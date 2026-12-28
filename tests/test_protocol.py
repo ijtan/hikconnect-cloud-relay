@@ -238,7 +238,50 @@ class ProtocolTests(unittest.TestCase):
 
     def test_media_idle_retries_immediately(self) -> None:
         self.assertEqual(relay._retry_delay_for_reason("media_idle", 120.0), 0.0)
+        self.assertEqual(relay._retry_delay_for_reason("planned_renewal", 120.0), 0.0)
         self.assertEqual(relay._retry_delay_for_reason("login", 120.0), 120.0)
+
+    def _run_relay_once(self, cloud_relay, stream) -> None:
+        client = Mock()
+        client.open_vtm_stream.return_value = stream
+        with patch.object(relay, "HikConnectClient", return_value=client):
+            cloud_relay._run_once()
+
+    def test_quietly_closed_stream_is_reported_for_immediate_retry(self) -> None:
+        cloud_relay = relay.CloudRelay(
+            "user", "password", "https://api.example.test", "station", 1, 1, 0, 5,
+            output_mode="rtsp",
+        )
+        stream = Mock()
+
+        def packets():
+            cloud_relay._set_disconnect_reason("planned_renewal")
+            return iter(())
+
+        stream.iter_packets.side_effect = packets
+        with self.assertRaisesRegex(RuntimeError, "VTM stream ended"):
+            self._run_relay_once(cloud_relay, stream)
+        self.assertEqual(cloud_relay._get_disconnect_reason(), "planned_renewal")
+
+    def test_session_is_renewed_before_cloud_expiry(self) -> None:
+        for received, age, expected_reason in [
+            (True, relay._SESSION_RENEWAL_SECONDS - 1, None),
+            (True, relay._SESSION_RENEWAL_SECONDS, "planned_renewal"),
+        ]:
+            with self.subTest(age=age):
+                cloud_relay = relay.CloudRelay(
+                    "user", "password", "https://api.example.test", "station", 1, 1, 0, 5
+                )
+                stream, stop, received_rtp = Mock(), Mock(), threading.Event()
+                stop.wait.side_effect = [False, True]
+                received_rtp.set()
+                cloud_relay._last_rtp_at = 100.0 + age
+                with patch.object(
+                    relay.time, "monotonic", side_effect=[100.0] + [100.0 + age] * 5
+                ):
+                    cloud_relay._watch_media_idle(stream, stop, received_rtp)
+                self.assertEqual(cloud_relay._get_disconnect_reason(), expected_reason)
+                self.assertEqual(stream.close.call_count, int(expected_reason is not None))
 
     def test_media_watchdog_distinguishes_expiry_from_cold_start(self) -> None:
         for received, idle, expected_reason in [
@@ -326,6 +369,29 @@ class ProtocolTests(unittest.TestCase):
         publisher._restart_event.set()
         publisher._forward_to_process(Mock())
         self.assertTrue(publisher._restart_event.is_set())
+
+    def test_rtsp_resync_keeps_child_and_waits_for_keyframe(self) -> None:
+        publisher = rtsp.RtspCopyPublisher("rtsp://127.0.0.1:8554/test")
+        keyframe = [b"\x67sps", b"\x68pps", b"\x65idr"]
+        publisher.submit(keyframe)
+        queued = publisher._queue.bytes
+        with patch.object(publisher, "_terminate_active_process") as terminate:
+            publisher.resync()
+            publisher.submit([b"\x41delta"])
+            self.assertEqual(publisher._queue.bytes, queued)
+            self.assertEqual(publisher.status, "waiting_for_keyframe")
+            publisher.submit(keyframe)
+        terminate.assert_not_called()
+        self.assertFalse(publisher._restart_event.is_set())
+        self.assertEqual(publisher._queue.bytes, queued * 2)
+
+    def test_rtsp_resync_restarts_child_when_format_changes(self) -> None:
+        publisher = rtsp.RtspCopyPublisher("rtsp://127.0.0.1:8554/test")
+        publisher.submit([b"\x67sps", b"\x68pps", b"\x65idr"])
+        publisher.resync()
+        publisher.submit([b"\x67other", b"\x68pps", b"\x65idr"])
+        self.assertTrue(publisher._restart_event.is_set())
+        self.assertEqual(publisher._queue.bytes, 0)
 
     def test_rtsp_reset_interrupts_failure_backoff(self) -> None:
         publisher = rtsp.RtspCopyPublisher("rtsp://127.0.0.1:8554/test")

@@ -22,12 +22,15 @@ from .vtm import rtp_payload, rtp_timestamp
 _LOGGER = logging.getLogger(__name__)
 _MEDIA_IDLE_TIMEOUT = 10.0
 _INITIAL_MEDIA_TIMEOUT = 20.0
+# The intercom silently stops media 1800 s into a session. Renewing just before
+# that avoids losing another _MEDIA_IDLE_TIMEOUT to noticing the expiry.
+_SESSION_RENEWAL_SECONDS = 1785.0
 
 
 def _retry_delay_for_reason(reason: str, backoff: float) -> float:
     """Retry media-expiry disconnects immediately; back off other failures."""
 
-    return 0.0 if reason == "media_idle" else backoff
+    return 0.0 if reason in ("media_idle", "planned_renewal") else backoff
 
 
 class H264Depacketizer:
@@ -488,12 +491,22 @@ class CloudRelay:
     def _watch_media_idle(
         self, stream, stop_event: threading.Event, received_rtp: threading.Event
     ) -> None:
-        """Recover stalled media quickly while allowing a longer cold start."""
+        """Renew before cloud expiry, and recover stalled or never-started media."""
 
+        session_started = time.monotonic()
         while not stop_event.wait(1.0):
             with self._metrics_lock:
                 idle_seconds = time.monotonic() - self._last_rtp_at
             had_media = received_rtp.is_set()
+            session_age = time.monotonic() - session_started
+            if had_media and session_age >= _SESSION_RENEWAL_SECONDS:
+                self._set_disconnect_reason("planned_renewal")
+                with self._metrics_lock:
+                    if self._recovery_started_at is None:
+                        self._recovery_started_at = time.monotonic()
+                _LOGGER.info("Renewing Hikvision VTM session after %.0fs", session_age)
+                stream.close()
+                return
             idle_limit = _MEDIA_IDLE_TIMEOUT if had_media else _INITIAL_MEDIA_TIMEOUT
             if idle_seconds >= idle_limit:
                 self._set_disconnect_reason("media_idle" if had_media else "waiting_for_rtp")
@@ -509,7 +522,7 @@ class CloudRelay:
     def _run_once(self) -> None:
         attempt_started = time.monotonic()
         if self._rtsp is not None:
-            self._rtsp.reset()
+            self._rtsp.resync()
         client = HikConnectClient(self.username, self.password, self.api_host)
         stream = None
         media_watchdog_stop: threading.Event | None = None
@@ -631,6 +644,10 @@ class CloudRelay:
                         stdin.write(b"\x00\x00\x00\x01" + nal)
                     if nals:
                         stdin.flush()
+            if not self.stop_event.is_set():
+                # Closing between reads ends iteration quietly; still use the
+                # recorded reason so renewal is not delayed by the default wait.
+                raise RuntimeError("VTM stream ended")
         finally:
             if media_watchdog_stop is not None:
                 media_watchdog_stop.set()
@@ -664,7 +681,7 @@ class CloudRelay:
                 output_thread.join(timeout=2)
             client.close()
             if self._rtsp is not None:
-                self._rtsp.reset()
+                self._rtsp.resync()
 
     def _start_ffmpeg(self) -> tuple[subprocess.Popen[bytes], BinaryIO]:
         ffmpeg = shutil.which("ffmpeg")

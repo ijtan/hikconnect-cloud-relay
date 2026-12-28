@@ -181,6 +181,8 @@ class MediaMtxServer:
                 **os.environ,
                 "MTX_RTSPADDRESS": f":{self._rtsp_port}",
                 "MTX_RTSPTRANSPORTS": "tcp",
+                # Outlast an unplanned cloud reconnect (10 s idle + ~4 s setup).
+                "MTX_READTIMEOUT": "30s",
                 "MTX_RTMP": "no",
                 "MTX_HLS": "no",
                 "MTX_WEBRTC": "no",

@@ -166,6 +166,10 @@ class H264CopyGate:
     def ready(self) -> bool:
         return self._ready
 
+    @property
+    def parameter_sets(self) -> tuple[bytes | None, bytes | None]:
+        return self._sps, self._pps
+
     def reset(self, *, clear_parameter_sets: bool) -> None:
         """Require another IDR; clear cached headers when the source changes."""
 
@@ -271,6 +275,8 @@ class RtspCopyPublisher:
         self._queue = _ByteQueue(max_queue_bytes)
         self._probe_url = self.publish_url if uses_managed_local_server(self.publish_url) else None
         self._gate = H264CopyGate()
+        # SPS/PPS the current child announced to readers; None until it has input.
+        self._published_parameter_sets: tuple[bytes | None, bytes | None] | None = None
         self._input_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._restart_event = threading.Event()
@@ -329,11 +335,24 @@ class RtspCopyPublisher:
             thread.join(timeout=12)
         self._set_status("stopped")
 
-    def reset(self) -> None:
-        """Reset the publisher after the cloud source reconnects."""
+    def resync(self) -> None:
+        """Wait for a fresh IDR from a new source while keeping the RTSP path up.
+
+        Readers see a short stall instead of a missing path. Data already queued
+        is still valid, so it is left for the child to publish.
+        """
 
         with self._input_lock:
             self._gate.reset(clear_parameter_sets=True)
+        if self.status in {"publishing", "streaming"}:
+            self._set_status("waiting_for_keyframe")
+
+    def reset(self) -> None:
+        """Restart the publisher child and require a fresh keyframe."""
+
+        with self._input_lock:
+            self._gate.reset(clear_parameter_sets=True)
+            self._published_parameter_sets = None
             self._queue.clear()
         self._restart_event.set()
         self._queue.wake()
@@ -348,7 +367,20 @@ class RtspCopyPublisher:
     def _submit_locked(self, nals: list[bytes]) -> None:
         if self._stop_event.is_set():
             return
+        was_ready = self._gate.ready
         ready = self._gate.feed(nals)
+        if ready and not was_ready:
+            parameter_sets = self._gate.parameter_sets
+            if self._published_parameter_sets not in (None, parameter_sets):
+                # Readers hold the old SDP, so a changed format needs a new session.
+                _LOGGER.warning("H.264 parameters changed; restarting RTSP publisher")
+                self._gate.reset(clear_parameter_sets=False)
+                self._published_parameter_sets = None
+                self._queue.clear()
+                self._restart_event.set()
+                self._queue.wake()
+                return
+            self._published_parameter_sets = parameter_sets
         if not ready:
             if self.status not in {"reconnecting", "error", "stopped"}:
                 self._set_status("waiting_for_keyframe")
@@ -403,6 +435,7 @@ class RtspCopyPublisher:
                 self._note_restart()
                 with self._input_lock:
                     self._gate.reset(clear_parameter_sets=False)
+                    self._published_parameter_sets = None
                     self._queue.clear()
                 self._restart_event.wait(retry_delay)
                 if self._stop_event.is_set():
@@ -427,6 +460,7 @@ class RtspCopyPublisher:
             self._note_restart()
             with self._input_lock:
                 self._gate.reset(clear_parameter_sets=False)
+                self._published_parameter_sets = None
                 self._queue.clear()
             self._set_status("reconnecting")
             if self._restart_event.is_set():
