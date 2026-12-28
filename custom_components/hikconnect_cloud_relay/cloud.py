@@ -8,12 +8,13 @@ device writes, or native SDK bindings.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode
 
@@ -67,6 +68,15 @@ def _redact(value: str) -> str:
 
 def _bool(value: Any) -> bool:
     return value is True or str(value).lower() in {"1", "true", "yes"}
+
+
+def _csv_first_int(value: Any) -> int | None:
+    """Parse the first integer in Hik-Connect's comma-separated telemetry fields."""
+    try:
+        parsed = int(str(value).split(",", 1)[0])
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
 
 
 @dataclass(frozen=True)
@@ -234,13 +244,17 @@ class HikConnectClient:
             raise HikConnectError(f"{method} {path}: Hik-Connect server error")
         return payload
 
-    def _call(self, method: str, path: str) -> dict[str, Any]:
+    def _call(
+        self, method: str, path: str, *, data: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         if not self.session_id:
             raise HikConnectError("call login() first")
-        reply = self._raw(method, path)
+        reply = self._raw(method, path, data=data)
         if _meta_code(reply) == 401:
             self.login()
-            reply = self._raw(method, path)
+            if data is not None and "sessionId" in data:
+                data = {**data, "sessionId": self.session_id or ""}
+            reply = self._raw(method, path, data=data)
         return reply
 
     def get_devices(self) -> list[HikDevice]:
@@ -319,6 +333,109 @@ class HikConnectClient:
                 )
             )
         return sorted(channels, key=lambda value: value.channel)
+
+    def get_device_status(self, serial: str) -> dict[str, Any]:
+        """Read cloud telemetry for one device without treating unknowns as faults."""
+        limit, offset = 50, 0
+        while True:
+            reply = self._call(
+                "GET",
+                "/v3/userdevices/v1/devices/pagelist"
+                f"?groupId=-1&limit={limit}&offset={offset}"
+                "&filter=CONNECTION,STATUS,STATUS_EXT,WIFI,P2P",
+            )
+            connections = reply.get("connectionInfos") or {}
+            statuses = reply.get("statusInfos") or {}
+            wifi_infos = reply.get("wifiInfos") or {}
+            for device in reply.get("deviceInfos") or []:
+                if not isinstance(device, dict) or str(device.get("deviceSerial")) != serial:
+                    continue
+                status = statuses.get(serial) or {}
+                connection = connections.get(serial) or {}
+                wifi = wifi_infos.get(serial) or {}
+                optionals = status.get("optionals") or {}
+                global_status = status.get("globalStatus")
+                if global_status is None:
+                    global_status = device.get("status")
+                try:
+                    online = int(global_status) == 1
+                except (TypeError, ValueError):
+                    online = None
+                disk_num = _csv_first_int(status.get("diskNum")) or 0
+                disk_health = _csv_first_int(optionals.get("diskHealth"))
+                net_type = wifi.get("netType")
+                signal = wifi.get("signal")
+                return {
+                    "online": online,
+                    "model": device.get("deviceType"),
+                    "firmware": device.get("version"),
+                    "local_ip": connection.get("localIp"),
+                    "wan_ip": connection.get("netIp") or optionals.get("wanIp"),
+                    "wifi_signal": signal if isinstance(signal, int) else None,
+                    "connection_type": (
+                        "wireless" if net_type == "wireless"
+                        else "wired" if net_type else None
+                    ),
+                    "upgrade_available": (
+                        _bool(status.get("upgradeAvailable"))
+                        if "upgradeAvailable" in status else None
+                    ),
+                    "storage_present": disk_num > 0,
+                    "storage_capacity_gb": (
+                        _csv_first_int(optionals.get("diskCapacity")) if disk_num else None
+                    ),
+                    "storage_health": (
+                        "healthy" if disk_health == 0
+                        else "problem" if disk_health is not None
+                        else "unknown"
+                    ) if disk_num else None,
+                    "offline_timestamp": device.get("offlineTimestamp"),
+                    "daylight_saving": optionals.get("daylightSavingTime"),
+                    "time_zone": optionals.get("timeZone"),
+                    "time_zone_no": optionals.get("tzCode"),
+                }
+            page = reply.get("page") or {}
+            if not page.get("hasNext"):
+                return {}
+            offset += limit
+
+    def get_call_status(self, serial: str) -> str:
+        """Read call state, returning unknown when the cloud endpoint is unavailable."""
+        reply = self._call("GET", f"/v3/devconfig/v1/call/{quote(serial)}/status")
+        if _meta_code(reply) != 200:
+            return "unknown"
+        data = reply.get("data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                return "unknown"
+        if not isinstance(data, dict):
+            return "unknown"
+        return {1: "idle", 2: "ringing", 3: "call in progress"}.get(
+            data.get("callStatus"), "unknown"
+        )
+
+    def get_device_time(self, serial: str) -> dict[str, str]:
+        """Read device clock fields through the read-only Hik-Connect ISAPI tunnel."""
+        request = {
+            "subSerial": serial,
+            "cmdId": "19713",
+            "transmissionData": "GET /ISAPI/System/time\r\n",
+            "clientType": "55",
+            "sessionId": self.session_id or "",
+            "lang": "2",
+        }
+        reply = self._call("POST", "/api/device/isapi", data=request)
+        body = reply.get("data")
+        if not isinstance(body, str):
+            return {}
+        fields = ("timeMode", "localTime", "timeZone")
+        return {
+            field: match.group(1).strip()
+            for field in fields
+            if (match := re.search(rf"<{field}>([^<]*)</{field}>", body))
+        }
 
     def _vtm_token(self) -> str:
         if not self.session_id:

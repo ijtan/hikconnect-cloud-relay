@@ -27,12 +27,14 @@ other Hikvision intercom kits may work too, but compatibility is not assumed.
 - A Home Assistant-hosted MJPEG stream for dashboards and browsers.
 - An FFmpeg-generated MPEG-TS/H.264 stream for Frigate and other consumers.
 - An optional RTSP/H.264 copy-mode publisher for Frigate and other consumers.
+- Read-only Hik-Connect sensors for call state, connectivity, Wi-Fi, device
+  clock, firmware, and available storage telemetry.
 - Configurable cloud stream selector, output FPS, JPEG quality, and relay host.
 - Snapshot, health, and statistics endpoints for troubleshooting.
 - Automatic reconnect with bounded backoff when the cloud session ends.
 
-This is currently a video integration. Microphone audio, two-way talk, door
-controls, and local-device protocols are not included in this release.
+This remains a read-only integration for device controls: microphone audio,
+two-way talk, door unlocking, and other write operations are not exposed.
 
 ## Why it exists
 

@@ -91,6 +91,96 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(inactive.linked)
         self.assertTrue(active.linked)
 
+    def test_cloud_status_preserves_unreported_storage_health(self) -> None:
+        client = cloud.HikConnectClient("user", "password")
+        client._call = lambda *_args, **_kwargs: {
+            "deviceInfos": [
+                {
+                    "deviceSerial": "station",
+                    "deviceType": "DS-KH6320Y-WTPE2",
+                    "version": "V2.2.18",
+                    "status": 1,
+                }
+            ],
+            "connectionInfos": {"station": {"localIp": "192.0.2.10"}},
+            "statusInfos": {
+                "station": {
+                    "globalStatus": 1,
+                    "diskNum": 1,
+                    "optionals": {
+                        "diskCapacity": "32,-1,-1",
+                        "diskHealth": "-1,-1,-1",
+                    },
+                }
+            },
+            "wifiInfos": {"station": {"netType": "wireless", "signal": 87}},
+            "page": {"hasNext": False},
+        }
+        try:
+            status = client.get_device_status("station")
+        finally:
+            client.close()
+
+        self.assertTrue(status["online"])
+        self.assertEqual(status["wifi_signal"], 87)
+        self.assertEqual(status["storage_capacity_gb"], 32)
+        self.assertEqual(status["storage_health"], "unknown")
+
+    def test_call_status_maps_supported_cloud_values(self) -> None:
+        client = cloud.HikConnectClient("user", "password")
+        client._call = lambda *_args, **_kwargs: {
+            "meta": {"code": 200},
+            "data": '{"callStatus":2}',
+        }
+        try:
+            self.assertEqual(client.get_call_status("station"), "ringing")
+        finally:
+            client.close()
+
+    def test_device_time_uses_only_isapi_get(self) -> None:
+        client = cloud.HikConnectClient("user", "password")
+        client.session_id = "session"
+        calls = []
+
+        def fake_call(method, path, *, data=None):
+            calls.append((method, path, data))
+            return {
+                "data": (
+                    "<Time><timeMode>NTP</timeMode><localTime>"
+                    "2026-10-01T08:18:01+01:00</localTime>"
+                    "<timeZone>UTC+01:00</timeZone></Time>"
+                )
+            }
+
+        client._call = fake_call
+        try:
+            time_data = client.get_device_time("station")
+        finally:
+            client.close()
+
+        self.assertEqual(time_data["timeMode"], "NTP")
+        self.assertEqual(time_data["localTime"], "2026-10-01T08:18:01+01:00")
+        self.assertEqual(calls[0][0:2], ("POST", "/api/device/isapi"))
+        self.assertTrue(calls[0][2]["transmissionData"].startswith("GET "))
+
+    def test_cloud_retry_refreshes_isapi_form_session_id(self) -> None:
+        client = cloud.HikConnectClient("user", "password")
+        client.session_id = "stale"
+        calls = []
+
+        def fake_raw(method, path, *, data=None):
+            calls.append(data)
+            return {"meta": {"code": 401}} if len(calls) == 1 else {"meta": {"code": 200}}
+
+        client._raw = fake_raw
+        client.login = lambda: setattr(client, "session_id", "fresh")
+        try:
+            client._call("POST", "/api/device/isapi", data={"sessionId": "stale"})
+        finally:
+            client.close()
+
+        self.assertEqual(calls, [{"sessionId": "stale"}, {"sessionId": "fresh"}])
+
     def test_chunk_buffer_drops_oldest_data_for_slow_clients(self) -> None:
         buffer = relay.ChunkBuffer(max_chunks=2)
         client = buffer.subscribe()
@@ -262,6 +352,39 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "VTM stream ended"):
             self._run_relay_once(cloud_relay, stream)
         self.assertEqual(cloud_relay._get_disconnect_reason(), "planned_renewal")
+
+    def test_slow_status_poll_does_not_block_renewal(self) -> None:
+        cloud_relay = relay.CloudRelay(
+            "user", "password", "https://api.example.test", "station", 1, 1, 0, 5,
+            output_mode="rtsp",
+        )
+        polling, release, renewed = threading.Event(), threading.Event(), threading.Event()
+        old_client = Mock()
+
+        def slow_poll(_serial):
+            polling.set()
+            release.wait(5)
+            return "idle"
+
+        old_client.get_call_status.side_effect = slow_poll
+        cloud_relay._cloud_client = old_client
+        poll = threading.Thread(target=cloud_relay.call_status, daemon=True)
+        poll.start()
+        self.assertTrue(polling.wait(2))
+        stream = Mock()
+        stream.iter_packets.return_value = iter(())
+
+        def renew():
+            with self.assertRaises(RuntimeError):
+                self._run_relay_once(cloud_relay, stream)
+            renewed.set()
+
+        renewal = threading.Thread(target=renew, daemon=True)
+        renewal.start()
+        self.assertTrue(renewed.wait(2))
+        release.set()
+        poll.join(2)
+        renewal.join(2)
 
     def test_session_is_renewed_before_cloud_expiry(self) -> None:
         for received, age, expected_reason in [

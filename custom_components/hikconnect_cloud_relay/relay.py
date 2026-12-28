@@ -262,6 +262,10 @@ class CloudRelay:
         self._recovery_started_at: float | None = None
         self._active_lock = threading.Lock()
         self._active_stream = None
+        self._cloud_client_lock = threading.Lock()
+        # Serialises status requests only; must never be needed for media recovery.
+        self._status_request_lock = threading.Lock()
+        self._cloud_client: HikConnectClient | None = None
         self._thread = threading.Thread(target=self._run, name="hikvision-vtm", daemon=True)
 
     @property
@@ -330,6 +334,27 @@ class CloudRelay:
 
     def unsubscribe_mpegts(self, client: queue.Queue[bytes]) -> None:
         self.mpegts.unsubscribe(client)
+
+    def device_status(self) -> dict[str, object]:
+        """Read status through the relay's current session, without a second login."""
+        with self._status_request_lock:
+            with self._cloud_client_lock:
+                client = self._cloud_client
+            if client is None:
+                return {}
+            status = client.get_device_status(self.serial)
+            if status:
+                status["device_time"] = client.get_device_time(self.serial)
+            return status
+
+    def call_status(self) -> str:
+        """Read call status through the relay's current cloud session."""
+        with self._status_request_lock:
+            with self._cloud_client_lock:
+                client = self._cloud_client
+            if client is None:
+                return "unknown"
+            return client.get_call_status(self.serial)
 
     @property
     def legacy_outputs_enabled(self) -> bool:
@@ -546,6 +571,9 @@ class CloudRelay:
             stream = client.open_vtm_stream(
                 self.serial, self.channel, self.stream_type, timeout=10.0
             )
+            # Share the session with status polls only once setup is done with it.
+            with self._cloud_client_lock:
+                self._cloud_client = client
             self._record_phase("vtm_endpoint", phase_started)
             _LOGGER.info(
                 "Hikvision VTM endpoint prepared in %.1fs",
@@ -679,6 +707,9 @@ class CloudRelay:
                 mpegts_thread.join(timeout=2)
             if output_thread is not None:
                 output_thread.join(timeout=2)
+            with self._cloud_client_lock:
+                if self._cloud_client is client:
+                    self._cloud_client = None
             client.close()
             if self._rtsp is not None:
                 self._rtsp.resync()

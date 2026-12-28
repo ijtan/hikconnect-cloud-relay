@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -9,8 +11,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
+    CALL_STATUS_POLL_INTERVAL,
     CONF_API_HOST,
     CONF_CHANNEL,
     CONF_DEVICE_SERIAL,
@@ -29,15 +33,17 @@ from .const import (
     DEFAULT_RELAY_HOST,
     DEFAULT_RTSP_PUBLISH_URL,
     DEFAULT_STREAM_TYPE,
+    DEVICE_STATUS_POLL_INTERVAL,
     DOMAIN,
-    OUTPUT_MODES,
     OUTPUT_MODE_RTSP,
+    OUTPUT_MODES,
 )
 from .media_view import HikvisionMediaView
 from .relay import CloudRelay
 from .rtsp import default_rtsp_publish_url, rtsp_reader_url
 
-_PLATFORMS = [Platform.CAMERA]
+_PLATFORMS = [Platform.CAMERA, Platform.SENSOR]
+_LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -83,13 +89,50 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         legacy_rtsp_url or generated_publish_url,
         Path(hass.config.path(f".storage/{DOMAIN}")),
     )
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
+    runtime: dict[str, Any] = {
         "relay": relay,
         "entry": entry,
         "relay_host": relay_host,
         "rtsp_reader_url": rtsp_reader_url(relay_host, serial, channel),
     }
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
     await hass.async_add_executor_job(relay.start)
+
+    async def _update_device_status() -> dict[str, object]:
+        try:
+            return await hass.async_add_executor_job(relay.device_status)
+        except Exception as err:
+            raise UpdateFailed(f"Hik-Connect device status poll failed: {err}") from err
+
+    async def _update_call_status() -> dict[str, str]:
+        try:
+            status = await hass.async_add_executor_job(relay.call_status)
+            return {"status": status}
+        except Exception as err:
+            raise UpdateFailed(f"Hik-Connect call status poll failed: {err}") from err
+
+    device_coordinator = DataUpdateCoordinator(
+        hass,
+        _LOGGER,
+        config_entry=entry,
+        name=f"{DOMAIN}_{serial}_device_status",
+        update_method=_update_device_status,
+        update_interval=timedelta(seconds=DEVICE_STATUS_POLL_INTERVAL),
+    )
+    call_coordinator = DataUpdateCoordinator(
+        hass,
+        _LOGGER,
+        config_entry=entry,
+        name=f"{DOMAIN}_{serial}_call_status",
+        update_method=_update_call_status,
+        update_interval=timedelta(seconds=CALL_STATUS_POLL_INTERVAL),
+    )
+    # The relay is already running, so a failed first poll must not abort setup:
+    # HA would retry and start a second relay. Sensors recover on the next poll.
+    await device_coordinator.async_refresh()
+    await call_coordinator.async_refresh()
+    runtime["device_coordinator"] = device_coordinator
+    runtime["call_coordinator"] = call_coordinator
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     return True
